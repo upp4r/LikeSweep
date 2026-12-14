@@ -43,6 +43,14 @@ Instead of manually unliking posts one by one, LikeSweep automates the selection
 
 ---
 
+## 📽️ Tutorial (Tap to play on YouTube)
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=QD0qWiY6ntQ">
+    <img src="https://img.youtube.com/vi/QD0qWiY6ntQ/maxresdefault.jpg" width="800" alt="SaveSweep Tutorial">
+  </a>
+</p>
+
+
 ## 📥 Installation
 
 LikeSweep is currently installed manually using your browser's extension developer mode.
