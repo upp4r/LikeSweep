@@ -3,7 +3,7 @@
 // the Instagram tab and its state lives in storage, so reopening the popup picks it straight up.
 
 const $ = (id) => document.getElementById(id);
-const FIELDS = ['batchSize', 'minDelay', 'maxDelay', 'maxPerRun'];
+const FIELDS = ['before', 'batchSize', 'minDelay', 'maxDelay', 'maxPerRun'];
 const LABELS = { idle: 'Ready', running: 'Running', paused: 'Paused', stopped: 'Stopped', done: 'Finished' };
 
 let state = {};
@@ -44,6 +44,9 @@ function render() {
   $('removed').textContent = state.removed || 0;
   $('limit').textContent = settings.maxPerRun ? ` / ${settings.maxPerRun}` : '';
   $('total').textContent = state.total || 0;
+  $('beforeNote').textContent = settings.before
+    ? `Likes from ${settings.before} on are kept.` : 'No date: ALL likes will be removed.';
+  $('beforeNote').className = settings.before ? '' : 'all';
 
   const running = status === 'running';
   const paused = status === 'paused';

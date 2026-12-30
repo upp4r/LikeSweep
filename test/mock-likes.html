@@ -1,0 +1,143 @@
+<!doctype html><meta charset="utf-8"><title>Fake Likes page</title>
+<style>#list{height:260px;overflow-y:auto}.t{display:inline-block;width:60px;height:60px;position:relative}.t img{width:50px;height:50px}span,div{min-height:1px}.off{pointer-events:none}</style>
+<script>
+// A fake Instagram Likes page. ?s=<scenario> (see SCENARIOS). No network, no Instagram.
+const NAME = new URLSearchParams(location.search).get('s');
+const TR = { select: 'Seç', cancel: 'İptal', n: 'seçildi', unlike: 'Beğenmekten Vazgeç', filter: 'Sırala ve filtrele', neu: 'En yeniden en eskiye',
+  old: 'En eskiden en yeniye', apply: 'Uygula', load: 'Yükleniyor...', box: 'Kutuyu işaretle / işaretini kaldır', none: 'Sonuç yok',
+  months: 'Ocak Şubat Mart Nisan Mayıs Haziran Temmuz Ağustos Eylül Ekim Kasım Aralık'.split(' '), order: ['m', 'd', 'y'],
+  tile: (i, d, m, y) => `Reels videosu, ${i}/18, @user.${i} adlı kullanıcıdan, ${d} ${TR.months[m]} ${y} tarihinde paylaşıldı` };
+const EN = { select: 'Select', cancel: 'Cancel', n: 'selected', unlike: 'Unlike', filter: 'Sort & filter', neu: 'Newest to oldest',
+  old: 'Oldest to newest', apply: 'Apply', load: 'Loading...', box: 'Toggle checkbox', none: 'No results',
+  months: 'January February March April May June July August September October November December'.split(' '), order: ['m', 'd', 'y'],
+  tile: (i, d, m, y) => `Video, ${i} of 18, by @user.${i}, posted on ${EN.months[m]} ${d}, ${y}` };
+const base = { lang: TR, old: 40, neu: 30, batch: 25, before: '2026-01-01', max: 0 };
+const SCENARIOS = {
+  turkish: {}, english: { lang: EN }, dayFirst: { lang: { ...TR, order: ['d', 'm', 'y'] }, old: 12, before: '2025-11-15', neu: 5 },
+  filterDropped: { drop: 'label' },   // the filter disappears after every Unlike and the page says so
+  filterSilentlyLost: { drop: 'silent' }, // it disappears, but the page still claims it is active
+  endDateLost: { drop: 'end', trap: false }, // only the end date is lost; the order stays oldest first
+  oddPost: { odd: [3] },              // one old like whose post claims a newer date than the limit: left alone
+  oddPosts: { odd: [2, 9, 16, 23, 30, 39] }, // several, spread out; they pile up at the top, one is the last
+  oddLost: { odd: [35], drop: 'silent' }, oddResume: { odd: [2, 9, 16, 23, 30, 37], pause: true }, // odd posts must not hide a lost filter
+  menusChanged: { menus: 5 }, dateIgnored: { stuck: true }, noDates: { undated: true },
+  nothingOld: { old: 0 }, limit: { max: 7 }, noLimitDate: { before: '', old: 10, neu: 10 }, pauseResume: { pause: true },
+  cutOffApplied: { cut: 'applied' }, cutOffNotApplied: { cut: 'not' }, // a batch of 5 was sent, then the page reloaded
+};
+const cfg = { ...base, ...SCENARIOS[NAME] }, L = cfg.lang;
+
+// chrome.* stand-in
+const store = { settings: { batchSize: cfg.batch, minDelay: 1, maxDelay: 1, maxPerRun: cfg.max, before: cfg.before } };
+let onMsg; const copy = (v) => JSON.parse(JSON.stringify(v));
+window.chrome = { runtime: { id: 'x', onMessage: { addListener: (f) => (onMsg = f) }, sendMessage: async () => ({ ok: false, error: 'mock' }) },
+  storage: { local: { get: async (k) => Object.fromEntries([].concat(k).filter((x) => x in store).map((x) => [x, copy(store[x])])), set: async (o) => Object.assign(store, copy(o)) } } };
+const command_ = (m) => new Promise((r) => onMsg(m, null, r));
+
+// likes: `at` = when it was liked, `post` = when it was published
+const day = (n) => new Date(Date.UTC(2026, 0, 1) + n * 864e5);
+let likes = [];
+for (let i = 0; i < cfg.old; i++) likes.push({ id: `1_${1000 + i}_n.jpg`, at: day(-1 - i * 9), post: day(-1 - i * 9 - (i % 3)), old: true });
+// some new likes are on OLD posts: only the filter (not the publishing date) can protect those
+for (let i = 0; i < cfg.neu; i++) likes.push({ id: `2_${2000 + i}_n.jpg`, at: day(3 + i * 9), post: cfg.trap !== false && i % 4 === 3 ? day(-400) : day(3 + i * 9) });
+for (const i of cfg.odd || []) Object.assign(likes[i], { post: day(361), odd: true });
+if (cfg.cut) {
+  const batch = [...likes].filter((l) => l.old).sort((a, b) => a.at - b.at).slice(0, 5).map((l) => l.id);
+  store.state = { status: 'paused', removed: 0, total: 0, pending: batch, pendingSince: performance.timeOrigin - 1000, pendingAt: 0 };
+  store.doneKeys = [];
+  if (cfg.cut === 'applied') likes = likes.filter((l) => !batch.includes(l.id));
+}
+let view = { oldest: false, end: null, label: 0, n: 18 }, sel = null, removed = [];
+const el = (h) => { const t = document.createElement('template'); t.innerHTML = h.trim(); return t.content.firstChild; };
+const rows = () => likes.filter((l) => !view.end || l.at < view.end).sort((a, b) => (view.oldest && !view.lost ? a.at - b.at : b.at - a.at));
+
+function draw(loading) {
+  const all = loading ? [] : rows(), show = all.slice(0, view.n), more = loading || all.length > show.length;
+  const app = document.getElementById('app'), top = document.getElementById('list')?.scrollTop || 0;
+  app.innerHTML = `<div role="tablist"></div><span>${view.oldest ? L.old : L.neu}</span> <span id="f">${L.filter}${view.label ? ` (${view.label})` : ''}</span> ` +
+    (loading ? '' : `<span id="s">${sel ? L.cancel : L.select}</span>`) + '<div id="list"></div>' +
+    (sel ? `<div><span>${sel.size} ${L.n}</span><div role="button" class="${sel.size ? '' : 'off'}" id="u" aria-label="${L.unlike}"><span>${L.unlike}</span></div></div>` : '');
+  const list = document.getElementById('list');
+  if (!all.length && !loading) list.append(el(`<div><span>${L.none}</span></div>`));
+  show.forEach((l, i) => {
+    const label = cfg.undated ? `Reels, @user.${i}` : L.tile(i + 1, l.post.getUTCDate(), l.post.getUTCMonth(), l.post.getUTCFullYear());
+    const tile = el(`<div class="t"><div role="button" aria-label="${label}"><img src="/img/${l.id}?x=1"></div></div>`);
+    if (sel) {
+      const box = el(`<div data-testid="bulk_action_checkbox"><div role="button" aria-label="${L.box}"><i style="--i:${sel.has(l.id) ? 'circle-check__filled' : 'circle__outline'}">.</i></div></div>`);
+      box.firstChild.onclick = () => { sel.has(l.id) ? sel.delete(l.id) : sel.add(l.id); draw(); };
+      tile.append(box);
+    }
+    list.append(tile);
+  });
+  if (more) list.append(el(`<div aria-label="${L.load}">.</div>`));
+  list.scrollTop = top;
+  let busy = false;
+  list.onscroll = () => { if (more && !loading && !busy && list.scrollTop + list.clientHeight > list.scrollHeight - 40) { busy = true; setTimeout(() => { view.n += 18; draw(); }, 150); } };
+  document.getElementById('f').onclick = openFilter;
+  if (!loading) document.getElementById('s').onclick = () => { sel = sel ? null : new Set(); setTimeout(draw, 80); };
+  if (sel) document.getElementById('u').onclick = confirmUnlike;
+}
+function reload() { sel = null; view.n = 18; draw(true); setTimeout(draw, 500); }
+
+function confirmUnlike() {
+  if (!sel.size) return;
+  const d = el(`<div role="dialog" aria-modal="true"><h2>?</h2><button>${L.unlike}</button><button>${L.cancel}</button></div>`);
+  document.body.append(d);
+  d.querySelectorAll('button')[1].onclick = () => d.remove();
+  d.querySelectorAll('button')[0].onclick = () => {
+    removed.push(...likes.filter((l) => sel.has(l.id)));
+    likes = likes.filter((l) => !sel.has(l.id));
+    d.remove();
+    if (cfg.drop === 'label') view = { oldest: false, end: null, label: 0, n: 18 };
+    if (cfg.drop === 'silent') { view.end = null; view.lost = true; }
+    if (cfg.drop === 'end') view.end = null;
+    reload();
+  };
+}
+function openFilter() {
+  const end = view.end ? new Date(view.end - 864e5) : new Date(Date.UTC(2026, 11, 30));
+  let v = { m: end.getUTCMonth() + 1, d: end.getUTCDate(), y: end.getUTCFullYear() }, oldest = view.oldest;
+  const back = el('<div role="dialog" aria-modal="true">.</div>'); // Instagram has an empty one too
+  const d = el('<div role="dialog" aria-modal="true"></div>');
+  document.body.append(back, d);
+  const menus = (cur, live) => L.order.map((p) => {
+    const max = p === 'm' ? 12 : new Date(Date.UTC(cur.y, cur.m, 0)).getUTCDate();
+    const o = p === 'y' ? Array.from({ length: 108 }, (_, i) => [2026 - i, 2026 - i]) : Array.from({ length: max }, (_, i) => [i + 1, p === 'm' ? L.months[i] : i + 1]);
+    const s = el('<select>' + o.map(([a, b]) => `<option value="${a}">${b}</option>`).join('') + '</select>');
+    s.value = cur[p];
+    s.onchange = () => { if (live && !cfg.stuck) { cur[p] = Number(s.value); cur.d = Math.min(cur.d, new Date(Date.UTC(cur.y, cur.m, 0)).getUTCDate()); } setTimeout(paint, 30); };
+    return s;
+  });
+  function paint() {
+    d.innerHTML = `<div><span>${L.filter}</span></div><div role="button" aria-label="${L.neu}"><span>${L.neu}</span></div><div role="button" aria-label="${L.old}"><span>${L.old}</span></div>`;
+    d.querySelectorAll('[role=button]')[0].onclick = () => { oldest = false; paint(); };
+    d.querySelectorAll('[role=button]')[1].onclick = () => { oldest = true; paint(); };
+    d.append(...menus({ m: 4, d: 21, y: 2018 }, false), ...menus(v, true).slice(0, cfg.menus ? 2 : 3));
+    const a = el(`<div role="button" aria-label="${L.apply}"><span>${L.apply}</span></div>`);
+    a.onclick = () => { view = { oldest, end: new Date(Date.UTC(v.y, v.m - 1, v.d + 1)), label: 1 + oldest, n: 18 }; back.remove(); d.remove(); reload(); };
+    d.append(a);
+  }
+  paint();
+}
+</script>
+<div id="app"></div>
+<script src="/shared.js"></script><script src="/content.js"></script>
+<script>
+(async () => {
+  draw();
+  const settled = async () => { while (!store.state || store.state.status === 'running') await new Promise((r) => setTimeout(r, 100)); return store.state; };
+  await command_({ cmd: 'start', resume: Boolean(cfg.cut), tabId: 1 });
+  await new Promise((r) => setTimeout(r, 50));
+  if (cfg.pause) {
+    while (!(store.state?.removed > 0) && store.state?.status !== 'paused') await new Promise((r) => setTimeout(r, 20));
+    await command_({ cmd: 'pause' });
+    const st = await settled(), at = removed.length;
+    await new Promise((r) => setTimeout(r, 2500));
+    window.pausedOk = st.status === 'paused' && removed.length === at && st.removed === at;
+    await command_({ cmd: 'start', resume: true, tabId: 1 });
+  }
+  const st = await settled();
+  parent.postMessage({ s: NAME, status: st.status, error: !!st.error, message: st.message, counted: st.removed, old: removed.filter((l) => l.old).length,
+    neu: removed.filter((l) => !l.old).length, oddLeft: likes.filter((l) => l.odd).length, oldLeft: likes.filter((l) => l.old && !l.odd && l.at < new Date(`${cfg.before || '2099-01-01'}T00:00:00Z`)).length,
+    wronglyRemoved: cfg.before ? removed.filter((l) => l.at >= new Date(`${cfg.before}T00:00:00Z`)).length : 0, left: likes.length, pausedOk: window.pausedOk }, '*');
+})();
+</script>

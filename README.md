@@ -30,6 +30,7 @@ Instead of manually unliking posts one by one, LikeSweep automates the selection
 
 ### 🚀 Features
 
+- 📅 **Date Limit** — Remove only likes given before a day you choose; newer likes are kept. A lone post whose publishing date is after that day is left alone and counted at the end.
 - 🧹 **Bulk Unlike** — Remove multiple liked posts in batches.
 - ⚙️ **Custom Batch Size** — Choose how many posts to process at a time.
 - ⏱️ **Adjustable Delays** — Configure randomized delays between actions.
@@ -132,6 +133,7 @@ Before starting, adjust the settings according to your needs.
 
 | Setting | Description |
 |---|---|
+| **Only likes before** | Likes given on or after this day are kept. Uses Instagram's own "Sort & filter" window, oldest first. Empty = no limit, ALL likes are removed. |
 | **Batch Size** | Number of posts selected before each Unlike action. |
 | **Minimum Delay** | Minimum waiting time between actions. |
 | **Maximum Delay** | Maximum waiting time between actions. |
@@ -224,13 +226,13 @@ It pauses when:
 |---|---|
 | Extension does not start | Reload the Instagram tab and try again. |
 | Likes page not detected | Make sure you are logged in and on the Likes page. |
-| Layout may have changed | Make sure Instagram is set to English. |
+| Layout may have changed | Make sure Instagram is set to English or Turkish. |
 | Extension pauses unexpectedly | Read the popup message and follow the instructions. |
 | Instagram asks for verification | Complete verification yourself. |
 | Instagram rate-limits activity | Wait several hours before trying again. |
 | Extension stops after an update | Reload the extension and your Instagram tab. |
 
-**Note:** LikeSweep currently supports Instagram's desktop website in English. It works with liked posts and reels displayed on the Likes page. Comment likes and story likes are not supported.
+**Note:** LikeSweep currently supports Instagram's desktop website in English and Turkish. It works with liked posts and reels displayed on the Likes page. Comment likes and story likes are not supported.
 
 ---
 
@@ -265,7 +267,7 @@ Requirements:
 Run the tests:
 
 ```bash
-node test/e2e.mjs
+node test/run.mjs
 ```
 
 The test suite does not access Instagram or modify your account.
@@ -286,7 +288,7 @@ LikeSweep/
 │
 └── test/
     ├── mock-likes.html
-    └── e2e.mjs
+    └── run.mjs
 ```
 
 ---

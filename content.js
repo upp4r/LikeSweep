@@ -33,11 +33,18 @@
 
 const LIKES_PATH = new URL(LIKES_URL).pathname.replace(/\/$/, '');
 const BOX = '[data-testid="bulk_action_checkbox"]';
-const BOX_FALLBACK = '[aria-label="Toggle checkbox"]';
+const BOX_FALLBACK = '[aria-label="Toggle checkbox"], [aria-label="Kutuyu işaretle / işaretini kaldır"]';
 const THUMB = '[role="button"][aria-label*="@"] img'; // post tile thumbnails ("…, by @user, …")
-const SPINNER = '[aria-label="Loading..."]';
+const SPINNER = '[aria-label="Loading..."], [aria-label="Yükleniyor..."]';
 const DIALOG = '[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
 const NON_EMPTY = '[data-testid="liked_container_non_empty_state"]';
+// Instagram's own words, in English and Turkish.
+const SELECT = /^(Select|Seç)$/;
+const CANCEL = /^(Cancel|İptal)$/;
+const UNLIKE = /^(unlike|beğenmekten vazgeç)$/i;
+const COUNTER = /^\d+ (selected|seçildi)$/i;
+const FILTER = /^(sort (&|and) filter|sırala ve filtrele)( \((\d+)\))?$/i;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const REFRESH_AFTER = 45 * 60 * 1000; // how old the page may get before it is hard-reloaded
 
 // Text Instagram shows when it blocks, limits or challenges an account (checked on the whole page)…
@@ -46,12 +53,16 @@ const BLOCKED = [
   /temporarily (blocked|restricted|locked)/i, /too many (requests|attempts)/i, /please wait a few minutes/i,
   /confirm (that )?it['’]?s you/i, /verify (it['’]?s you|your identity)/i, /help us confirm/i,
   /suspicious (login|activity)/i, /unusual activity/i, /automated behaviou?r/i, /security check/i, /captcha/i,
+  /daha sonra tekrar dene/i, /[iİ]şlem engellendi/i, /belirli (hareketleri|etkinlikleri|işlemleri) kısıtl/i,
+  /geçici olarak (engellen|kısıtlan|kilitlen)/i, /birkaç dakika bekle/i, /(sen|siz) olduğunu(zu)? (doğrula|onayla)/i,
+  /kimliğini(zi)? doğrula/i, /şüpheli (giriş|hareket|etkinlik)/i, /olağan ?dışı (hareket|etkinlik)/i, /otomatik davranış/i,
 ];
 // …and generic failures (only checked inside dialogs/alerts, where they can't be post content).
-const FAILED = [/something went wrong/i, /couldn['’]?t (unlike|complete|load|refresh)/i, /an error occurred/i, /problem with (this|your) request/i];
+const FAILED = [/something went wrong/i, /couldn['’]?t (unlike|complete|load|refresh)/i, /an error occurred/i, /problem with (this|your) request/i,
+  /bir şeyler ters gitti/i, /bir (sorun|hata) oluştu/i, /(yüklenemedi|yenilenemedi|tamamlanamadı)/i];
 
 const LIST_MISSING = 'The Likes list did not load: no "Select" button found. Instagram\'s layout may have changed ' +
-  '(the extension also expects Instagram to be in English).';
+  '(the extension also expects Instagram to be in English or Turkish).';
 const STALE = 'Instagram still lists posts this run already unliked (or tried to), so that unlike may not have gone ' +
   'through. Paused so nothing is clicked twice. Reload the page and press Resume; if they are still listed after ' +
   'that, press Stop and then Start to retry them.';
@@ -62,6 +73,7 @@ class Problem extends Error {} // the page isn't what we expect: pause and tell 
 let state = {};     // this tab's copy of storage "state" while it runs (the content script is its only writer then)
 let want = 'idle';  // what the popup asked for: 'running' | 'paused' | 'stopped'
 let looping = false;
+let filteredFor = ''; // the date this page's list is filtered for ('' = not filtered by us); a reload clears it
 let wake = null;    // cuts the current interruptible delay short so Pause/Stop feel immediate
 
 // ─── Messages from the popup (and the background's liveness check) ──────────────────────────
@@ -137,7 +149,7 @@ async function run() {
 }
 
 async function loop() {
-  if (state.pending?.length) await settlePending();
+  if (state.pending?.length) await settlePending(normalizeSettings((await chrome.storage.local.get('settings')).settings));
   for (let first = true; ; first = false) {
     checkpoint();
     const settings = normalizeSettings((await chrome.storage.local.get('settings')).settings);
@@ -146,8 +158,15 @@ async function loop() {
     if (Date.now() - performance.timeOrigin >= REFRESH_AFTER) await refreshPage();
     if (!first) await wait(settings, 'Next batch in');
     const removed = await unlikeBatch(Math.min(settings.batchSize, left), settings);
-    if (!removed) return 'No more liked posts found. All done!';
+    if (!removed) return settings.before ? `No more likes from before ${settings.before}. All done!${oddNote(settings.before)}` : 'No more liked posts found. All done!';
   }
+}
+
+// Late posts still in the filtered list when the run ends.
+function oddNote(before) {
+  const n = [...document.querySelectorAll(THUMB)].filter((img) =>
+    isLate({ day: postDay(img.closest('[aria-label*="@"]').getAttribute('aria-label')) }, before)).length;
+  return n ? ` ${plural(n, 'post')} left alone: published after the limit, so the date is unclear.` : '';
 }
 
 // Hard-reload this page (the same as Ctrl+Shift+R). Only called between two batches, when nothing is
@@ -170,7 +189,7 @@ async function refreshPage() {
 //     may be picked again (that's a retry, not a second unlike);
 //   - none is listed, although the first one would be within the loaded posts → it applied: count it;
 //   - otherwise it can't be verified: don't count it, and never tick those posts again this run.
-async function settlePending() {
+async function settlePending({ before }) {
   const { pending, pendingSince = Infinity, pendingAt = 0 } = state;
   // Only a page loaded after the batch was sent shows its outcome (not this page, not an older tab).
   if (performance.timeOrigin <= pendingSince) {
@@ -179,6 +198,10 @@ async function settlePending() {
   }
   await say('Checking the batch that was interrupted…');
   let view = await waitForList();
+  if (before) { // the batch was picked from the filtered list, so only that list can show its outcome
+    await filterList(before);
+    view = await waitForList();
+  }
   if (view === 'empty') {
     await delay(5000, false); // make sure it's really empty, not still loading
     checkpoint();
@@ -200,10 +223,20 @@ async function unlikeBatch(limit, settings) {
     checkpoint();
     if (pageState() === 'empty') return 0;
   }
+  const { before } = settings;
+  odd = new Set((await chrome.storage.local.get('oddKeys')).oddKeys || []);
+  if (before && !filterHolds(before)) {
+    await filterList(before);
+    if ((await waitForList()) === 'empty') {
+      await delay(5000, false);
+      checkpoint();
+      if (pageState() === 'empty') return 0;
+    }
+  }
 
   await enterSelectionMode();
   const skip = new Set((await chrome.storage.local.get('doneKeys')).doneKeys || []);
-  const keys = await selectPosts(limit, skip);
+  const keys = await selectPosts(limit, skip, before);
   if (!keys.length) {
     await leaveSelectionMode(); // the list has ended
     return 0;
@@ -226,6 +259,7 @@ async function unlikeBatch(limit, settings) {
   try {
     checkpoint();
     if (selectedCount() !== keys.length) throw new Problem('The selection changed while waiting. Paused to be safe.');
+    if (before) await checkDates(before, keys);
     unlike = unlikeBarButton();
     if (!unlike) throw new Problem('Could not find an enabled "Unlike" button in the selection bar.');
   } catch (e) {
@@ -257,6 +291,144 @@ async function unlikeBatch(limit, settings) {
   await save({ pending: null, pendingSince: null, removed: state.removed + keys.length,
     total: (state.total || 0) + keys.length, message: `Unliked ${plural(keys.length, 'post')}.` });
   return keys.length;
+}
+
+// ─── Date limit ─────────────────────────────────────────────────────────────────────────────
+//
+// Instagram knows when each like was given, the page doesn't show it. So the date limit is Instagram's own
+// "Sort & filter" window: end date = the day before the limit, oldest first. Live page (Dec 2026): the filter
+// survives the refresh after every Unlike. Three checks keep newer likes safe even if that ever changes:
+//   1. before every batch the filter must still be shown as active (filterHolds);
+//   2. oldest first: if only the end date got lost, the next likes are still the oldest ones;
+//   3. a post published on or after the limit is never ticked, and several posts published well after the limit
+//      close together mean the filter is gone, which pauses the run (checkDates).
+// One such post alone among old ones is an odd post, not a lost filter: Instagram's filtered list really holds a
+// few posts with a later publishing date than their like (seen live: 1 in 855). It stays liked and is counted.
+
+const dayBefore = (day) => new Date(Date.parse(`${day}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10);
+const filterButton = () => leaves(FILTER).find((el) => !el.closest(DIALOG));
+const filterCount = () => Number(filterButton()?.textContent.trim().match(FILTER)[4] || 0);
+const filterDialog = () => openDialogs().find((d) => d.querySelectorAll('select').length === 6);
+let oldestFirst = ''; // Instagram's label for that order, read from its own window
+
+const filterHolds = (before) => filteredFor === before && filterCount() > 0 &&
+  leaves((t) => t === oldestFirst).some((el) => !el.closest(DIALOG));
+
+async function filterList(before) {
+  filteredFor = '';
+  const last = dayBefore(before);
+  await say(`Filtering the list: likes up to ${last}, oldest first…`);
+  await leaveSelectionMode();
+  const button = await waitFor(filterButton, 15000, 'Could not find Instagram\'s "Sort & filter" button. Nothing more was removed.');
+  button.click();
+  // While Instagram's window is open Pause/Stop have to wait: only real problems abort (interruptible = false).
+  await waitFor(filterDialog, 10000, 'Instagram\'s "Sort & filter" window did not open. Nothing more was removed.', false);
+  await delay(rand(400, 800), false);
+
+  const controls = () => [...(filterDialog()?.querySelectorAll('[role="button"], button') || [])].filter(shown);
+  // Newest first, oldest first, Apply: the only labelled buttons, in this order in every language.
+  const labelled = () => controls().filter((el) => el.getAttribute('aria-label'));
+  if (labelled().length !== 3) throw new Problem(FILTER_CHANGED);
+  oldestFirst = labelled()[1].getAttribute('aria-label').trim();
+  labelled()[1].click();
+  await delay(rand(400, 800), false);
+
+  const [year, month, day] = last.split('-').map(Number);
+  for (const [part, value] of [['year', year], ['month', month], ['day', day]]) await setEndDate(part, value);
+  const end = endDate();
+  if (!end || Number(end.year.value) !== year || Number(end.month.value) !== month || Number(end.day.value) !== day) {
+    throw new Problem(FILTER_CHANGED);
+  }
+  const apply = await waitFor(() => labelled().length === 3 && usable(labelled()[2]) && labelled()[2], 5000,
+    'Instagram did not accept the date (its "Apply" button stayed off). Close its window. Nothing more was removed.', false);
+  apply.click();
+  await waitFor(() => !filterDialog(), 10000, 'Pressed "Apply" but the "Sort & filter" window stayed open. Nothing more was removed.', false);
+  await delay(1000, false); // Instagram empties the list at once, then loads the filtered one
+  filteredFor = before;
+  await waitFor(() => filterHolds(before) && pageState(), 20000, 'Instagram did not show the date filter as active. Nothing more was removed.');
+}
+
+const FILTER_CHANGED = 'Instagram\'s "Sort & filter" window looks different now, so the date could not be set. ' +
+  'Close it. Nothing more was removed.';
+
+// The end date's three menus: the last three of the window. Their order differs by language, so tell them
+// apart by content: month names, years, or days.
+function endDate() {
+  const menus = [...(filterDialog()?.querySelectorAll('select') || [])].slice(-3);
+  const found = {};
+  for (const menu of menus) {
+    const { text = '', value = '' } = menu.options[0] || {};
+    found[Number.isNaN(Number(text)) ? 'month' : Number(value) > 1000 ? 'year' : 'day'] = menu;
+  }
+  return found.year && found.month && found.day ? found : null;
+}
+
+async function setEndDate(part, value) {
+  const menu = () => endDate()?.[part];
+  // Changing the year or month re-creates the other menus, so the option may need a moment to appear.
+  await waitFor(() => [...(menu()?.options || [])].some((o) => Number(o.value) === value), 5000, FILTER_CHANGED, false);
+  if (Number(menu().value) === value) return;
+  const el = menu();
+  el.value = [...el.options].find((o) => Number(o.value) === value).value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  await delay(rand(400, 700), false);
+  if (Number(menu()?.value) !== value) throw new Problem(FILTER_CHANGED);
+}
+
+const NEAR = 6;     // a late post is judged by this many posts on each side of it
+const MAX_LATE = 2; // so many late posts within that stretch are still odd ones; more mean the filter is gone
+let odd = new Set(); // late posts already judged odd: they pile up at the top of the list, so they no longer count
+
+// Two days of slack: the like dates may be cut at midnight in another time zone.
+const isLate = (post, before) => post.day >= new Date(Date.parse(`${before}T00:00:00Z`) + 2 * DAY_MS).toISOString().slice(0, 10);
+
+// Throws if the list can't be trusted to hold only likes from before the limit. Returns the posts that may be
+// ticked: those published before the limit, up to the first late post that can't be judged yet.
+async function checkDates(before, keys) {
+  if (!filterHolds(before)) throw new Problem('Instagram dropped the date filter. Paused so no newer like is removed. Press Resume to set it again.');
+  const listed = posts();
+  if (listed.length && listed.every((p) => !p.day)) {
+    throw new Problem('Could not read the posts\' dates, so the date limit can\'t be checked. Nothing more was removed.');
+  }
+  const lost = (post) => {
+    filteredFor = '';
+    throw new Problem(`The list shows ${post.day ? `posts from ${post.day}` : 'a post from an unknown date'}, although it is filtered for likes ` +
+      `before ${before}. Paused so no newer like is removed. Press Resume to set the filter again.`);
+  };
+  const wrong = listed.find((p) => keys.includes(p.key) && !(p.day && p.day < before));
+  if (wrong) lost(wrong);
+
+  const judged = listed.filter((p) => !odd.has(p.key));
+  const more = Boolean(document.querySelector(SPINNER));
+  const found = [];
+  let end = judged.length;
+  for (const [i, post] of judged.entries()) {
+    if (!isLate(post, before)) continue;
+    const near = judged.slice(Math.max(0, i - NEAR), i + NEAR + 1);
+    if (near.filter((p) => isLate(p, before)).length > MAX_LATE) lost(post);
+    if (more && i + NEAR >= judged.length) end = Math.min(end, i); // too few posts after it to tell: load more first
+    else if (post.key) found.push(post.key);
+  }
+  if (found.length) {
+    found.forEach((key) => odd.add(key));
+    await chrome.storage.local.set({ oddKeys: [...odd].slice(-5000) });
+  }
+  return judged.slice(0, end).filter((p) => p.day && p.day < before);
+}
+
+const MONTHS = [['january', 'ocak'], ['february', 'şubat'], ['march', 'mart'], ['april', 'nisan'], ['may', 'mayıs'], ['june', 'haziran'],
+  ['july', 'temmuz'], ['august', 'ağustos'], ['september', 'eylül'], ['october', 'ekim'], ['november', 'kasım'], ['december', 'aralık']];
+
+// "…, 19 Eylül 2019 tarihinde paylaşıldı" / "… December 31, 2025" → "2019-09-19"; '' if there's no date.
+function postDay(label) {
+  const [, d1, m1, y1] = /(\d{1,2}) (\p{L}+) (\d{4})(?!\d)/u.exec(label || '') || [];
+  const [, m2, d2, y2] = /(\p{L}+) (\d{1,2}), (\d{4})(?!\d)/u.exec(label || '') || [];
+  for (const [d, name, y] of [[d1, m1, y1], [d2, m2, y2]]) {
+    const month = name ? MONTHS.findIndex((names) => names.includes(name.toLocaleLowerCase('en'))) + 1 : 0;
+    if (month) return `${y}-${String(month).padStart(2, '0')}-${d.padStart(2, '0')}`;
+  }
+  return '';
 }
 
 // Wait until the Likes list is showing (or known to be empty). A hidden tab whose list is still
@@ -297,12 +469,14 @@ async function leaveSelectionMode() {
 }
 
 // Tick up to `limit` posts that this run hasn't handled yet, loading more posts when needed.
-async function selectPosts(limit, skip) {
+async function selectPosts(limit, skip, before) {
   const picked = [];
   while (picked.length < limit) {
     checkpoint();
+    const allowed = before && (await checkDates(before, []));
     const listed = posts();
-    const next = listed.find((p) => p.key && !skip.has(p.key) && !picked.includes(p.key));
+    const usableKeys = allowed && new Set(allowed.map((p) => p.key));
+    const next = listed.find((p) => p.key && !skip.has(p.key) && !picked.includes(p.key) && (!before || usableKeys.has(p.key)));
     if (!next) {
       if (!picked.length) {
         // Nothing usable is loaded. Say why now, rather than scrolling on and blaming Instagram later.
@@ -312,14 +486,14 @@ async function selectPosts(limit, skip) {
         if (listed.length && listed.every((p) => !p.key)) {
           throw new Problem('Could not identify the posts (their thumbnails have no image address).');
         }
-        if (listed.some((p) => skip.has(p.key)) && listed.every((p) => !p.key || skip.has(p.key))) throw new Problem(STALE);
+        if (listed.some((p) => skip.has(p.key)) && listed.every((p) => !p.key || skip.has(p.key) || (before && odd.has(p.key)))) throw new Problem(STALE);
       }
       if (await loadMore(picked.length > 0)) continue;
       break;
     }
-    const before = ticked(next.box);
-    if (before === null) throw new Problem('Can\'t tell whether posts are ticked: Instagram\'s checkbox looks different now.');
-    if (before) throw new Problem('A post was already ticked before the extension touched it. Paused to be safe.');
+    const wasTicked = ticked(next.box);
+    if (wasTicked === null) throw new Problem('Can\'t tell whether posts are ticked: Instagram\'s checkbox looks different now.');
+    if (wasTicked) throw new Problem('A post was already ticked before the extension touched it. Paused to be safe.');
 
     toggleOf(next.box).click();
     // The tile is re-rendered on every toggle, so look it up again by key.
@@ -380,7 +554,7 @@ async function cleanup() {
     if (securityProblem() || strangeDialog()) return;
     const dialog = confirmButton()?.closest(DIALOG);
     if (dialog) {
-      leaves('Cancel', dialog)[0]?.click();
+      leaves(CANCEL, dialog)[0]?.click();
       await delay(500, false);
     }
     await leaveSelectionMode();
@@ -406,28 +580,30 @@ const toggleOf = (box) => (box.matches('[role="button"]') ? box : box.querySelec
 const findPost = (key) => posts().find((p) => p.key === key);
 const present = (keys) => [...document.images].filter((img) => keys.includes(imageKey(img))).length;
 const inSelectionMode = () => Boolean(document.querySelector(boxSelector())) || selectedCount() !== null;
-const selectButton = () => leaves('Select').find((el) => !el.closest(DIALOG));
-const cancelButton = () => leaves('Cancel').find((el) => !el.closest(DIALOG));
-const isUnlike = (el) => /^unlike$/i.test((el.getAttribute('aria-label') || el.textContent).trim());
+const selectButton = () => leaves(SELECT).find((el) => !el.closest(DIALOG));
+const cancelButton = () => leaves(CANCEL).find((el) => !el.closest(DIALOG));
+const isUnlike = (el) => UNLIKE.test((el.getAttribute('aria-label') || el.textContent).trim());
 const openDialogs = () => [...document.querySelectorAll(DIALOG)].filter(shown);
 // A dialog that isn't our own "Unlike" confirmation: cleanup() leaves it for the user.
 const strangeDialog = () => openDialogs().some((d) => !unlikeControls(d).length);
 
 // Visible leaf elements whose text matches (Bloks renders labels as bare <span>s).
 function leaves(match, root = document) {
-  const test = typeof match === 'string' ? (t) => t === match : (t) => match.test(t);
+  const test = typeof match === 'function' ? match : (t) => match.test(t);
   return [...root.querySelectorAll('span, div, button, h1, h2, h3')]
     .filter((el) => !el.firstElementChild && test(el.textContent.trim()) && shown(el));
 }
 
 function selectedCount() {
-  const counter = leaves(/^\d+ selected$/i)[0];
+  const counter = leaves(COUNTER)[0];
   return counter ? parseInt(counter.textContent, 10) : null;
 }
 
 // 'selecting' | 'list' | 'loading' (hidden tab, no posts yet) | 'empty' | null (still loading / not recognised)
 function pageState() {
   if (inSelectionMode()) return 'selecting';
+  // A filtered list without results keeps its Select button and shows "No results".
+  if (filteredFor && filterCount() && selectButton() && !document.querySelector(SPINNER) && !document.querySelector(THUMB)) return 'empty';
   if (selectButton()) return 'list';
   if (document.querySelector(SPINNER)) return document.hidden ? 'loading' : null;
   if (document.querySelector('[role="tablist"]') && !document.querySelector(NON_EMPTY) && !document.querySelector(THUMB)) {
@@ -444,7 +620,9 @@ function posts() {
     let tile = box.parentElement;
     while (tile && tile !== document.body && !tile.querySelector('img')) tile = tile.parentElement;
     if (!tile || tile === document.body || tile.querySelectorAll(sel).length !== 1) return [];
-    return [{ box, key: imageKey(tile.querySelector('img')) }];
+    const img = tile.querySelector('img');
+    const label = (img.closest('[aria-label*="@"]') || tile.querySelector('[aria-label*="@"]'))?.getAttribute('aria-label');
+    return [{ box, key: imageKey(img), day: postDay(label) }];
   });
 }
 
@@ -479,7 +657,7 @@ function unlikeControls(root) {
 
 // The bottom bar holding "N selected" and the Unlike button.
 function selectionBar() {
-  const counter = leaves(/^\d+ selected$/i)[0];
+  const counter = leaves(COUNTER)[0];
   for (let el = counter?.parentElement; el && el !== document.body; el = el.parentElement) {
     if ([...el.querySelectorAll('button, [role="button"]')].some(isUnlike)) return el;
   }
